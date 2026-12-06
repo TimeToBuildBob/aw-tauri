@@ -1212,7 +1212,7 @@ fn run_daemon() {
     }
 }
 
-/// Port conflicts notify instead of opening a modal, including login launches.
+/// Prefer notifications for port conflicts; fall back to a dialog on send errors.
 fn show_server_error(app: &AppHandle, failure: server_error::StartupError) {
     error!("{failure}");
     if failure.is_port_conflict() {
@@ -1234,19 +1234,21 @@ fn show_server_error(app: &AppHandle, failure: server_error::StartupError) {
         if !tauri::is_dev() {
             notification.app_id(&app.config().identifier);
         }
-        if let Err(error) = notification.show() {
-            warn!("Failed to show startup notification: {error}");
+        match notification.show() {
+            Ok(_) => {
+                app.exit(1);
+                return;
+            }
+            Err(error) => warn!("Failed to show startup notification: {error}"),
         }
-        app.exit(1);
-    } else {
-        let app = app.clone();
-        app.clone()
-            .dialog()
-            .message(failure.to_string())
-            .kind(MessageDialogKind::Error)
-            .title("ActivityWatch could not start")
-            .show(move |_| app.exit(1));
     }
+    let app = app.clone();
+    app.clone()
+        .dialog()
+        .message(failure.to_string())
+        .kind(MessageDialogKind::Error)
+        .title("ActivityWatch could not start")
+        .show(move |_| app.exit(1));
 }
 
 /// Prepare the aw-server state, config, and dashboard URL.
