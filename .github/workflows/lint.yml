@@ -27,7 +27,9 @@ jobs:
     - name: Check formatting
       run: cd src-tauri; cargo fmt -- --check
     - name: Test external-link and blob-export routing
-      run: node src-tauri/src/external_links.test.cjs
+      run: |
+        node src-tauri/src/external_links.test.cjs
+        node src-tauri/src/module_alert.test.cjs
     - name: Test download destination reservations
       run: |
         rustc --edition 2021 --test src-tauri/src/downloads.rs -o /tmp/aw-download-tests

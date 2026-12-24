@@ -360,6 +360,14 @@ impl ManagerState {
             Some(true)
         }
     }
+    /// Whether `name` is stopped because a stop was requested. False while a replacement for it
+    /// is being started.
+    fn is_switched_off(&self, name: &str) -> bool {
+        self.modules
+            .get(name)
+            .is_some_and(|module| module.pending_shutdown && module.run_state == Some(false))
+    }
+
     fn is_module_running(&self, name: &str) -> bool {
         self.modules
             .get(name)
@@ -888,6 +896,24 @@ pub(crate) fn handle_module_menu_click(
     name: &str,
 ) {
     let mut s = state.lock().expect("Failed to acquire manager_state lock");
+    click_module(&mut s, datastore, name);
+}
+
+/// Handles the start button of the module-alert window: what a click in the tray does for a
+/// stopped module. Does nothing if the module runs by now, so an old window can't stop it.
+/// Call on the main thread, like the tray handler: `set_notify_enabled` updates a menu item.
+pub(crate) fn start_stopped_module(
+    state: &Mutex<ManagerState>,
+    datastore: &aw_datastore::Datastore,
+    name: &str,
+) {
+    let mut s = state.lock().expect("Failed to acquire manager_state lock");
+    if !s.is_module_running(name) {
+        click_module(&mut s, datastore, name);
+    }
+}
+
+fn click_module(s: &mut ManagerState, datastore: &aw_datastore::Datastore, name: &str) {
     if name == NOTIFY_MODULE {
         if !s.modules.contains_key(name) {
             warn!("Ignoring tray click for unknown module {name}");
@@ -963,6 +989,8 @@ fn handle(
         }
 
         let event_tx_for_restart = event_tx.clone();
+        let mut started = None;
+        let mut switched_off = None;
         let snapshot = {
             let mut state_guard = state.lock().expect("Failed to acquire manager_state lock");
             match msg {
@@ -973,10 +1001,7 @@ fn handle(
                         .get(&name)
                         .is_some_and(|m| m.restart_count > 0 && !m.pending_shutdown);
                     state_guard.started_module(&name, pid, args);
-                    if was_recovery {
-                        // Module came back after a crash — update the open alert window in place.
-                        show_module_recovered(&event_tx, &name);
-                    }
+                    started = Some((name, was_recovery));
                 }
                 ModuleMessage::Stopped { name, pid, output } => {
                     let name_clone = name.clone();
@@ -989,7 +1014,11 @@ fn handle(
                         debug!("Module {name} exited with error status");
                     }
                     let plan = state_guard.plan_for_exit(&name, pid);
-                    if plan != RestartPlan::Skip {
+                    let unexpected = plan != RestartPlan::Skip;
+                    if state_guard.is_switched_off(&name) {
+                        switched_off = Some(name.clone());
+                    }
+                    if unexpected {
                         let exited_zero = output.status.success();
                         thread::spawn(move || match plan {
                             RestartPlan::Skip => {}
@@ -1011,7 +1040,7 @@ fn handle(
                                         "Stopped unexpectedly. Restarting in {secs} seconds…\n\
                                          Automatic retry {attempt} of {MAX_AUTO_RESTARTS} — you don’t need to do anything yet."
                                     ),
-                                    module_alert_ui::StatusKind::Warning,
+                                    module_alert_ui::StatusKind::Restarting,
                                 );
 
                                 thread::sleep(Duration::from_secs(secs));
@@ -1028,6 +1057,14 @@ fn handle(
                                 // retry). Any start since the crash supersedes this retry.
                                 if module.generation != generation || module.pending_shutdown {
                                     debug!("Skipping automatic restart of {name_clone}: state changed during backoff");
+                                    let switched_off = state_guard.is_switched_off(&name_clone);
+                                    drop(state_guard);
+                                    if switched_off {
+                                        show_module_switched_off(
+                                            &event_tx_for_restart,
+                                            &name_clone,
+                                        );
+                                    }
                                     return;
                                 }
                                 module.restart_count = restart_count + 1;
@@ -1055,11 +1092,10 @@ fn handle(
                                     &event_tx_for_restart,
                                     &name_clone,
                                     &format!(
-                                        "Couldn’t restart after several tries, so it was left stopped.\n\n\
-                                         Open the ActivityWatch tray menu and choose Open log folder, \
-                                         then check the log for “{name_clone}” for the error details."
+                                        "Left off after {MAX_AUTO_RESTARTS} automatic restarts.\n\
+                                         Anything it records is missing until it runs again."
                                     ),
-                                    module_alert_ui::StatusKind::Warning,
+                                    module_alert_ui::StatusKind::Stopped,
                                 );
                             }
                         });
@@ -1069,7 +1105,15 @@ fn handle(
                         String::from_utf8_lossy(&output.stdout)
                     );
                     if output.status.success() {
-                        debug!(
+                        // The alert sends the user to the log, so what a module said before it
+                        // ended by itself has to be there, whatever its exit status.
+                        let level = if unexpected && !output.stderr.is_empty() {
+                            log::Level::Info
+                        } else {
+                            log::Level::Debug
+                        };
+                        log::log!(
+                            level,
                             "Module {name} stderr: {}",
                             String::from_utf8_lossy(&output.stderr)
                         );
@@ -1095,6 +1139,14 @@ fn handle(
         };
         if let Some(snapshot) = snapshot {
             update_tray_menu(snapshot, &event_tx);
+        }
+        // Without the manager lock: this can wait for an alert window that is being built, which
+        // needs the UI thread, which may be waiting for the manager lock.
+        if let Some((name, was_recovery)) = started {
+            show_module_started(&event_tx, &name, was_recovery);
+        }
+        if let Some(name) = switched_off {
+            show_module_switched_off(&event_tx, &name);
         }
     }
 }
@@ -1507,10 +1559,18 @@ fn show_module_warning(
     module_alert_ui::show_or_update(app, module_name, message, kind);
 }
 
-/// Update the module-alert UI when a module comes back after a crash restart.
-/// Does not open a new window if the user already dismissed it.
-fn show_module_recovered(event_tx: &Option<Sender<ManagerEvent>>, module_name: &str) {
-    let message = "Back up and running again.";
+/// Tell the module-alert window, if it is open, that a module runs again: after an automatic
+/// restart, or because the user started it (tray menu or the window's own button).
+/// Without that window only a recovery is worth a message.
+fn show_module_started(
+    event_tx: &Option<Sender<ManagerEvent>>,
+    module_name: &str,
+    was_recovery: bool,
+) {
+    if !was_recovery && (event_tx.is_some() || crate::is_daemon_mode()) {
+        return;
+    }
+    let message = "Started again. Checking that it keeps running…";
     if let Some(tx) = event_tx {
         let _ = tx.send(ManagerEvent::Notification {
             title: "ActivityWatch".to_string(),
@@ -1523,7 +1583,25 @@ fn show_module_recovered(event_tx: &Option<Sender<ManagerEvent>>, module_name: &
         return;
     }
     let app = get_app_handle();
-    module_alert_ui::update_if_open(app, module_name, message, module_alert_ui::StatusKind::Ok);
+    module_alert_ui::update_if_open(
+        app,
+        module_name,
+        message,
+        module_alert_ui::StatusKind::Started,
+    );
+}
+
+/// Tell the module-alert window, if it is open, that the user switched a module off.
+fn show_module_switched_off(event_tx: &Option<Sender<ManagerEvent>>, module_name: &str) {
+    if event_tx.is_some() || crate::is_daemon_mode() {
+        return;
+    }
+    module_alert_ui::update_if_open(
+        get_app_handle(),
+        module_name,
+        "Switched off.",
+        module_alert_ui::StatusKind::Off,
+    );
 }
 
 fn send_tauri_notification(title: &str, message: &str) {
@@ -1889,6 +1967,22 @@ mod tests {
             state_with_module("aw-watcher", 3, Instant::now().checked_sub(STABLE_UPTIME));
         state.stopped_module("aw-watcher", 1234);
         assert_eq!(state.modules["aw-watcher"].restart_count, 0);
+    }
+
+    #[test]
+    fn switched_off_only_after_a_requested_stop() {
+        let name = "aw-watcher";
+        let mut state = state_with_module(name, 0, None);
+        state.stopped_module(name, 1234);
+        assert!(!state.is_switched_off(name), "ended by itself");
+
+        let mut state = state_with_module(name, 0, None);
+        state.stop_module(name);
+        assert!(!state.is_switched_off(name), "still shutting down");
+        state.stopped_module(name, 1234);
+        assert!(state.is_switched_off(name));
+        state.start_module(name, None);
+        assert!(!state.is_switched_off(name), "being started again");
     }
 
     #[test]

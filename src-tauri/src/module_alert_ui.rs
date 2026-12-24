@@ -13,7 +13,7 @@ pub const WINDOW_LABEL: &str = "module-alert";
 pub const URI_SCHEME: &str = "aw-module-alert";
 
 const WINDOW_WIDTH: f64 = 440.0;
-const WINDOW_HEIGHT: f64 = 320.0;
+const WINDOW_HEIGHT: f64 = 400.0;
 
 /// Serializes window create/update so concurrent module crashes do not race on
 /// the fixed `module-alert` label and drop a status update.
@@ -25,15 +25,23 @@ pub const ALERT_HTML: &str = include_str!("../assets/module-alert.html");
 /// Visual kind for a module status row.
 #[derive(Clone, Copy)]
 pub enum StatusKind {
-    Warning,
-    Ok,
+    /// Stopped by itself; an automatic restart is on its way.
+    Restarting,
+    /// Left stopped after the last automatic restart. The row offers to start it.
+    Stopped,
+    /// Started, by an automatic restart or the user. The window calls it running once it stays up.
+    Started,
+    /// Stopped because the user asked for it.
+    Off,
 }
 
 impl StatusKind {
     fn as_str(self) -> &'static str {
         match self {
-            StatusKind::Warning => "warning",
-            StatusKind::Ok => "ok",
+            StatusKind::Restarting => "restarting",
+            StatusKind::Stopped => "stopped",
+            StatusKind::Started => "started",
+            StatusKind::Off => "off",
         }
     }
 }
@@ -113,7 +121,7 @@ pub fn show_or_update(app: &AppHandle, module_name: &str, message: &str, kind: S
     }
 }
 
-/// Update a module row only if the alert window is already open (e.g. recovery after restart).
+/// Update a module row only if the alert window is already open (e.g. it runs again).
 /// Does not create or focus the window.
 pub fn update_if_open(app: &AppHandle, module_name: &str, message: &str, kind: StatusKind) {
     let _guard = ALERT_LOCK
@@ -143,7 +151,7 @@ fn eval_set_status(window: &WebviewWindow, module_name: &str, message: &str, kin
     let name_js = serde_json::to_string(module_name).unwrap_or_else(|_| "\"unknown\"".to_string());
     let message_js =
         serde_json::to_string(message).unwrap_or_else(|_| "\"Something went wrong.\"".to_string());
-    let kind_js = serde_json::to_string(kind.as_str()).unwrap_or_else(|_| "\"warning\"".into());
+    let kind_js = serde_json::to_string(kind.as_str()).unwrap_or_else(|_| "\"restarting\"".into());
     let script = format!(
         "window.__awModuleAlert && window.__awModuleAlert.setStatus({}, {}, {});",
         name_js, message_js, kind_js
