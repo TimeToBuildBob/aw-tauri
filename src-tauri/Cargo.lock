@@ -483,6 +483,7 @@ dependencies = [
  "open",
  "png 0.17.16",
  "quick-xml",
+ "rocket",
  "rust-embed",
  "rust-embed-impl",
  "rust-embed-utils",
