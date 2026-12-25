@@ -1293,6 +1293,20 @@ fn open_external(url: String, app: tauri::AppHandle) {
     });
 }
 
+/// Whether the main window may load `url`: the dashboard under either of its local
+/// names, and `blob:`/`about:` documents. The window has no address bar, so another
+/// site in it would look like ActivityWatch.
+fn stays_in_main_window(url: &Url, dashboard: &Url) -> bool {
+    match url.scheme() {
+        "blob" | "about" => true,
+        "http" => {
+            matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
+                && url.port_or_known_default() == dashboard.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
 /// The Rust opener API does not apply the plugin's scope. Validate before the
 /// handoff and pass exactly the parsed URL to the OS, including normalization.
 fn open_external_with(url: &str, opener: impl FnOnce(&str)) {
@@ -1616,6 +1630,8 @@ pub fn run() {
                 // browser via the open_external Tauri command. This approach works reliably for
                 // SPA-generated links where on_navigation (which only fires for top-level
                 // webview navigations) would miss JS-driven internal route changes.
+                // on_navigation is the backstop for what is not a click on a link: forms,
+                // redirects and scripts. It also sees pages embedded in a frame.
                 let download_destinations = Mutex::new(downloads::Destinations::default());
                 // Compare effective ports: HTTP and HTTPS both omit their default
                 // port from URL.port, but those defaults are different services.
@@ -1623,6 +1639,8 @@ pub fn run() {
                     .port_or_known_default()
                     .expect("Dashboard HTTP URL must have a port")
                     .to_string();
+                let navigation_app = app.handle().clone();
+                let navigation_dashboard = dashboard_url.clone();
                 let _main_window = WebviewWindowBuilder::new(
                     app,
                     "main",
@@ -1632,6 +1650,13 @@ pub fn run() {
                 .inner_size(800.0, 600.0)
                 .zoom_hotkeys_enabled(true)
                 .visible(false)
+                .on_navigation(move |url| {
+                    let stays = stays_in_main_window(url, &navigation_dashboard);
+                    if !stays {
+                        open_external(url.to_string(), navigation_app.clone());
+                    }
+                    stays
+                })
                 .on_download(move |webview, event| {
                     match event {
                         tauri::webview::DownloadEvent::Requested { destination, .. } => {
@@ -1681,8 +1706,14 @@ pub fn run() {
                     r#"
                     document.addEventListener('click', function(e) {
                         var el = e.target;
-                        while (el && el.tagName !== 'A') { el = el.parentElement; }
+                        while (el && !/^(a|area)$/i.test(el.tagName)) { el = el.parentElement; }
                         if (!el || !el.href) { return; }
+                        // A link inside an SVG has no parsed URL; read it through an HTML link.
+                        if (typeof el.href !== 'string') {
+                            var svgHref = el.href.baseVal;
+                            el = document.createElement('a');
+                            el.href = svgHref;
+                        }
                         // Blob exports belong to the webview's native download handler,
                         // not the OS URL opener (which cannot resolve webview blob URLs).
                         if (el.href.startsWith('blob:') && el.hasAttribute('download')) { return; }
@@ -1963,7 +1994,7 @@ mod tests {
     use super::{
         already_running_message, build_dashboard_url, default_linux_modules,
         export_saved_dialog_text, load_existing_config, open_external_with, parse_config_bytes,
-        rejected_launch_message, update_prompt_body, UserConfig,
+        rejected_launch_message, stays_in_main_window, update_prompt_body, Url, UserConfig,
     };
 
     #[test]
@@ -1997,6 +2028,27 @@ mod tests {
             opened.push(value.to_owned());
         });
         assert_eq!(opened, ["https://example.com/a"]);
+    }
+
+    #[test]
+    fn main_window_loads_only_the_dashboard() {
+        let dashboard = build_dashboard_url(5600, Some("secret"));
+        for (url, stays) in [
+            (dashboard.as_str(), true),
+            ("http://localhost:5600/pages/my-watcher/?start=1", true),
+            ("http://127.0.0.1:5600/#/buckets", true),
+            ("blob:http://localhost:5600/7f2c", true),
+            ("about:srcdoc", true),
+            ("https://activitywatch.net/", false),
+            ("http://localhost:9999/", false),
+            ("https://localhost:5600/", false),
+            ("http://localhost.example.com:5600/", false),
+            ("http://localhost@evil.example:5600/", false),
+            ("file:///etc/passwd", false),
+        ] {
+            let parsed = Url::parse(url).unwrap();
+            assert_eq!(stays_in_main_window(&parsed, &dashboard), stays, "{url}");
+        }
     }
 
     #[test]
