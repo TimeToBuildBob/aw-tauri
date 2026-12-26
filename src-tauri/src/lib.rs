@@ -1405,6 +1405,7 @@ pub(crate) fn prepare_aw_server(
 /// `ignite` does not bind either — Rocket binds inside `launch`, and only reaches
 /// `on_liftoff` once the listener is bound. That is the first moment a start can
 /// be called successful, so the signal comes from there.
+#[allow(clippy::result_large_err)] // the type is Rocket's, and this runs once
 async fn run_server(
     server_state: ServerState,
     aw_config: AWConfig,
